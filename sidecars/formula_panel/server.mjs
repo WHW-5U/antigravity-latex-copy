@@ -1,11 +1,12 @@
 /**
  * Antigravity 2.38.0 Sidecar Web UI Server for LaTeX Formula Copy.
  *
- * - Zero external dependencies (Node.js >= 20 built-ins only)
- * - Serves the Auxiliary Pane UI (/ui.html, /app.js, /styles.css, /preload.js)
- * - Watches the active conversation's transcript_full.jsonl / transcript.jsonl
- *   and markdown artifacts, streaming live updates over SSE (/api/events)
- * - Follows Antigravity sidecar auth & token propagation conventions
+ * - Uses Antigravity's official `sidecar_sdk` (`SidecarApp`, `Response`) when
+ *   launched by Antigravity 2.38.0, with a zero-dependency `node:http` fallback
+ *   for standalone execution and automated tests.
+ * - Reads the active conversation's `transcript_full.jsonl` / `transcript.jsonl`
+ *   and markdown artifacts, returning structured LaTeX formulas with signature
+ *   short-circuiting for fast, low-overhead live polling.
  */
 
 import http from 'node:http';
@@ -22,7 +23,6 @@ const DEFAULT_PORT = 8765;
 const HOST = '127.0.0.1';
 const TOKEN_HEADER = 'x-sidecar-token';
 const MAX_CONVERSATIONS = 25;
-const POLL_INTERVAL_MS = 1200;
 
 const RESERVED_IDS = new Set(['.', '..', 'null', 'undefined']);
 
@@ -56,6 +56,22 @@ function isFile(filePath) {
 
 export function resolveAppDataDir(customAppDir) {
   if (customAppDir) return customAppDir;
+
+  const sidecarOverride = process.env.ANTIGRAVITY_SIDECAR_APP_DATA_DIR?.trim();
+  if (sidecarOverride && isDir(path.join(sidecarOverride, 'brain'))) {
+    return sidecarOverride;
+  }
+
+  const execDataDir = process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR?.trim();
+  if (execDataDir) {
+    for (let d = execDataDir; d !== path.dirname(d); d = path.dirname(d)) {
+      if (path.basename(d) === 'sidecar_data') {
+        const candidate = path.dirname(d);
+        if (isDir(path.join(candidate, 'brain'))) return candidate;
+      }
+    }
+  }
+
   const envDir = process.env.ANTIGRAVITY_APP_DATA_DIR?.trim();
   if (envDir) return envDir;
 
@@ -98,7 +114,7 @@ function listMarkdownArtifacts(brainDir, convId) {
     const fullPath = path.join(convDir, entry.name);
     try {
       const stat = fs.statSync(fullPath);
-      if (stat.size > 5 * 1024 * 1024) continue; // skip huge files > 5MB
+      if (stat.size > 5 * 1024 * 1024) continue;
       const content = fs.readFileSync(fullPath, 'utf-8');
       const formulas = extractFormulas(content).map((f, idx) => ({
         id: `art-${entry.name}-${idx + 1}`,
@@ -129,7 +145,6 @@ function readConversationSummary(brainDir, convId) {
   if (!transcriptPath) return null;
   try {
     const stat = fs.statSync(transcriptPath);
-    // Read just the first chunk for quick title extraction
     const fd = fs.openSync(transcriptPath, 'r');
     const buf = Buffer.alloc(Math.min(stat.size, 8192));
     const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
@@ -186,7 +201,34 @@ export function listRecentConversations(brainDir, limit = MAX_CONVERSATIONS) {
   return summaries.slice(0, limit);
 }
 
-export function buildConversationPayload(brainDir, requestedConvId) {
+function computeFastSignature(brainDir, convId) {
+  const transcriptPath = resolveTranscriptPath(brainDir, convId);
+  let tSig = 'none';
+  if (transcriptPath) {
+    try {
+      const s = fs.statSync(transcriptPath);
+      tSig = `${s.size}:${Math.floor(s.mtimeMs)}`;
+    } catch {
+      tSig = 'err';
+    }
+  }
+  const convDir = path.join(brainDir, convId);
+  let mdParts = [];
+  try {
+    for (const entry of fs.readdirSync(convDir, { withFileTypes: true })) {
+      if (entry.isFile() && !entry.name.startsWith('.') && entry.name.toLowerCase().endsWith('.md')) {
+        const s = fs.statSync(path.join(convDir, entry.name));
+        mdParts.push(`${entry.name}:${s.size}:${Math.floor(s.mtimeMs)}`);
+      }
+    }
+  } catch {
+    // ignore
+  }
+  mdParts.sort();
+  return `${convId}|${tSig}|${mdParts.join(',')}`;
+}
+
+export function buildConversationPayload(brainDir, requestedConvId, sinceSig = '') {
   let convId = typeof requestedConvId === 'string' ? requestedConvId.trim() : '';
   const recent = listRecentConversations(brainDir, MAX_CONVERSATIONS);
 
@@ -199,11 +241,21 @@ export function buildConversationPayload(brainDir, requestedConvId) {
       conversationId: '',
       title: '暂无对话',
       updatedAt: new Date().toISOString(),
+      signature: 'empty',
       turns: [],
       formulas: [],
       artifacts: [],
       stats: { total: 0, assistant: 0, user: 0, display: 0, inline: 0, artifacts: 0 },
       conversations: recent,
+    };
+  }
+
+  const signature = computeFastSignature(brainDir, convId);
+  if (sinceSig && sinceSig === signature) {
+    return {
+      conversationId: convId,
+      signature,
+      unchanged: true,
     };
   }
 
@@ -215,7 +267,6 @@ export function buildConversationPayload(brainDir, requestedConvId) {
     stats: { total: 0, assistant: 0, user: 0, display: 0, inline: 0 },
   };
   let updatedAt = new Date().toISOString();
-  let signature = 'empty';
 
   if (transcriptPath) {
     try {
@@ -223,7 +274,6 @@ export function buildConversationPayload(brainDir, requestedConvId) {
       updatedAt = stat.mtime.toISOString();
       const raw = fs.readFileSync(transcriptPath, 'utf-8');
       parsed = parseTranscript(raw);
-      signature = `${convId}:${stat.size}:${Math.floor(stat.mtimeMs)}`;
     } catch {
       // keep empty parsed state
     }
@@ -231,13 +281,12 @@ export function buildConversationPayload(brainDir, requestedConvId) {
 
   const artifacts = listMarkdownArtifacts(brainDir, convId);
   const artifactFormulaCount = artifacts.reduce((sum, a) => sum + a.formulaCount, 0);
-  const artSig = artifacts.map((a) => `${a.filename}:${a.updatedAt}:${a.formulaCount}`).join('|');
 
   return {
     conversationId: convId,
     title: parsed.title,
     updatedAt,
-    signature: `${signature}|${artSig}`,
+    signature,
     turns: parsed.turns,
     formulas: parsed.formulas,
     artifacts,
@@ -249,10 +298,6 @@ export function buildConversationPayload(brainDir, requestedConvId) {
   };
 }
 
-/**
- * Inject ?token=...&conversationId=... onto local src="/..." and href="/..."
- * attributes in HTML, matching Antigravity's official sidecar SDK behavior.
- */
 function rewriteHtmlAssetUrls(html, token, conversationId) {
   if (!token && !conversationId) return html;
   const params = [];
@@ -280,15 +325,17 @@ function readPreloadJs(appDataDir) {
   return `// Antigravity sidecar preload stub\nwindow.sidecar = window.sidecar || {};\n`;
 }
 
+/**
+ * Fallback zero-dependency HTTP server (used in tests and standalone runs
+ * when Antigravity's `sidecar_sdk` is not on NODE_PATH).
+ */
 export function createFormulaSidecarServer(options = {}) {
   const appDataDir = resolveAppDataDir(options.appDataDir);
   const brainDir = options.brainDir || path.join(appDataDir, 'brain');
   const token = options.token ?? process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN ?? '';
   const staticDir = options.staticDir || __dirname;
-  const pollIntervalMs = options.pollIntervalMs ?? POLL_INTERVAL_MS;
 
   const preloadContent = readPreloadJs(appDataDir);
-  const sseClients = new Set();
 
   const validateToken = (req, urlObj) => {
     if (!token) return true;
@@ -296,27 +343,6 @@ export function createFormulaSidecarServer(options = {}) {
     const queryVal = urlObj.searchParams.get('token')?.trim() || '';
     return headerVal === token || queryVal === token;
   };
-
-  // Single gentle watcher interval for all active SSE clients (Windows-safe & low overhead)
-  const pollTimer = setInterval(() => {
-    if (sseClients.size === 0) return;
-    for (const client of sseClients) {
-      if (client.res.writableEnded || client.res.destroyed) {
-        sseClients.delete(client);
-        continue;
-      }
-      try {
-        const payload = buildConversationPayload(brainDir, client.convId);
-        if (payload.signature !== client.lastSignature) {
-          client.lastSignature = payload.signature;
-          client.res.write(`data: ${JSON.stringify(payload)}\n\n`);
-        }
-      } catch {
-        // ignore transient read errors while file is being written
-      }
-    }
-  }, pollIntervalMs);
-  pollTimer.unref?.();
 
   const server = http.createServer((req, res) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
@@ -333,7 +359,6 @@ export function createFormulaSidecarServer(options = {}) {
     const urlObj = new URL(req.url || '/', `http://${HOST}`);
     const pathname = urlObj.pathname;
 
-    // Static pages & assets
     if (method === 'GET' && (pathname === '/' || pathname === '/ui.html')) {
       try {
         let html = fs.readFileSync(path.join(staticDir, 'ui.html'), 'utf-8');
@@ -377,8 +402,6 @@ export function createFormulaSidecarServer(options = {}) {
       return;
     }
 
-    // Auth check for mutating APIs (matches Antigravity official sidecar SDK:
-    // GET endpoints & EventSource streams are bound to 127.0.0.1 ephemeral port)
     if (method !== 'GET' && !validateToken(req, urlObj)) {
       res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify({ error: 'unauthorized' }));
@@ -394,50 +417,10 @@ export function createFormulaSidecarServer(options = {}) {
 
     if (method === 'GET' && pathname === '/api/formulas') {
       const convId = urlObj.searchParams.get('conversationId') || urlObj.searchParams.get('conversation_id') || 'auto';
-      const payload = buildConversationPayload(brainDir, convId);
+      const sinceSig = urlObj.searchParams.get('sinceSig') || '';
+      const payload = buildConversationPayload(brainDir, convId, sinceSig);
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-cache' });
       res.end(JSON.stringify(payload));
-      return;
-    }
-
-    if (method === 'GET' && pathname === '/api/events') {
-      const convId = urlObj.searchParams.get('conversationId') || urlObj.searchParams.get('conversation_id') || 'auto';
-      res.socket?.setNoDelay?.(true);
-      res.writeHead(200, {
-        'Content-Type': 'text/event-stream; charset=utf-8',
-        'Cache-Control': 'no-cache, no-transform',
-        Connection: 'keep-alive',
-        'X-Accel-Buffering': 'no',
-      });
-
-      const initial = buildConversationPayload(brainDir, convId);
-      res.write(`data: ${JSON.stringify(initial)}\n\n`);
-
-      const client = { res, convId, lastSignature: initial.signature };
-      sseClients.add(client);
-
-      const heartbeat = setInterval(() => {
-        if (res.writableEnded || res.destroyed) {
-          clearInterval(heartbeat);
-          sseClients.delete(client);
-          return;
-        }
-        try {
-          res.write(': ping\n\n');
-        } catch {
-          clearInterval(heartbeat);
-          sseClients.delete(client);
-        }
-      }, 20000);
-      heartbeat.unref?.();
-
-      const cleanup = () => {
-        clearInterval(heartbeat);
-        sseClients.delete(client);
-      };
-      req.once('close', cleanup);
-      res.once('close', cleanup);
-      res.once('error', cleanup);
       return;
     }
 
@@ -445,35 +428,68 @@ export function createFormulaSidecarServer(options = {}) {
     res.end(JSON.stringify({ error: 'Not Found' }));
   });
 
-  const closeAll = () => {
-    clearInterval(pollTimer);
-    for (const client of sseClients) {
-      try {
-        if (!client.res.writableEnded) client.res.end();
-      } catch {
-        // ignore
-      }
-    }
-    sseClients.clear();
-  };
-
-  server.on('close', closeAll);
-
+  const closeAll = () => {};
   return { server, closeAll };
 }
 
+/**
+ * Start using Antigravity's official `sidecar_sdk` when available (matches
+ * built-in sidecars like `swarm_board`), falling back to `http.createServer`.
+ */
 async function main() {
+  const appDataDir = resolveAppDataDir();
+  const brainDir = path.join(appDataDir, 'brain');
+  console.log(`[latex-copy] appDataDir=${appDataDir}`);
+
+  let sdk = null;
+  try {
+    sdk = await import('sidecar_sdk');
+  } catch {
+    sdk = null;
+  }
+
+  if (sdk && typeof sdk.SidecarApp === 'function') {
+    const { SidecarApp, Response } = sdk;
+    const app = new SidecarApp();
+
+    const serveHtml = () => fs.readFileSync(path.join(__dirname, 'ui.html'), 'utf-8');
+    app.page('/', serveHtml);
+    app.page('/ui.html', serveHtml);
+
+    app.api(
+      '/styles.css',
+      () => new Response(fs.readFileSync(path.join(__dirname, 'styles.css'), 'utf-8'), { contentType: 'text/css; charset=utf-8' }),
+      'GET',
+    );
+    app.api(
+      '/app.js',
+      () => new Response(fs.readFileSync(path.join(__dirname, 'app.js'), 'utf-8'), { contentType: 'application/javascript; charset=utf-8' }),
+      'GET',
+    );
+    app.api('/api/health', () => ({ ok: true, name: 'latex-copy', version: '1.0.0', mode: 'sidecar_sdk' }), 'GET');
+    app.api('/api/conversations', () => ({ conversations: listRecentConversations(brainDir, MAX_CONVERSATIONS) }), 'GET');
+    app.api('/api/formulas', (data) => {
+      const convId = data?.conversationId || data?.conversation_id || app.config?.conversationId || 'auto';
+      const sinceSig = typeof data?.sinceSig === 'string' ? data.sinceSig : '';
+      return buildConversationPayload(brainDir, convId, sinceSig);
+    }, 'GET');
+
+    await app.run();
+    console.log(`[latex-copy] SidecarApp listening on http://${HOST}:${app.getPort?.() ?? process.env.ANTIGRAVITY_SIDECAR_WEB_PORT}`);
+    return;
+  }
+
+  // Fallback standalone HTTP server
   const envPort = process.env.ANTIGRAVITY_SIDECAR_WEB_PORT;
   const parsedPort = envPort ? parseInt(envPort, 10) : NaN;
   const port = Number.isNaN(parsedPort) ? DEFAULT_PORT : parsedPort;
 
-  const { server, closeAll } = createFormulaSidecarServer();
-
+  const { server, closeAll } = createFormulaSidecarServer({ appDataDir, brainDir });
   await new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(port, HOST, () => {
       const actualPort = server.address()?.port ?? port;
-      console.log(`[latex-copy] Sidecar server listening on http://${HOST}:${actualPort}`);
+      console.log(`[latex-copy] Standalone server listening on http://${HOST}:${actualPort}`);
       resolve();
     });
   });

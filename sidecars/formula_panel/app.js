@@ -2,9 +2,17 @@
   'use strict';
 
   const STORAGE_KEY = 'ag_latex_copy_prefs_v1';
+  const POLL_MS = 1500;
+
+  const rawSearch =
+    (typeof window.__ANTIGRAVITY_SIDECAR_SEARCH__ === 'string' &&
+      window.__ANTIGRAVITY_SIDECAR_SEARCH__) ||
+    (typeof window.location?.search === 'string' ? window.location.search : '');
+  const initialParams = new URLSearchParams(rawSearch);
 
   const state = {
     payload: null,
+    lastSignature: '',
     activeTab: 'chat', // 'chat' | 'artifacts'
     selectedConvId: 'auto',
     copyFormat: 'raw', // 'raw' | 'auto' | 'inline' | 'block' | 'latex'
@@ -13,7 +21,8 @@
     newestFirst: true,
     includeUser: false,
     searchQuery: '',
-    eventSource: null,
+    pollTimer: null,
+    inFlight: false,
     toastTimer: null,
   };
 
@@ -32,7 +41,7 @@
       if (typeof saved.newestFirst === 'boolean') state.newestFirst = saved.newestFirst;
       if (typeof saved.includeUser === 'boolean') state.includeUser = saved.includeUser;
     } catch {
-      // Sandboxed iframes may disable localStorage
+      // Sandboxed iframes may restrict localStorage
     }
   }
 
@@ -53,72 +62,69 @@
     }
   }
 
-  function getUrlParam(name) {
-    try {
-      return new URLSearchParams(window.location.search).get(name)?.trim() || '';
-    } catch {
-      return '';
-    }
-  }
-
   function getHostConversationId() {
-    const fromSidecar = window.sidecar && typeof window.sidecar.conversationId === 'string'
-      ? window.sidecar.conversationId.trim()
-      : '';
+    const fromSidecar =
+      window.sidecar && typeof window.sidecar.conversationId === 'string'
+        ? window.sidecar.conversationId.trim()
+        : '';
     if (fromSidecar) return fromSidecar;
-    return getUrlParam('conversationId') || getUrlParam('conversation_id') || '';
+    return (
+      initialParams.get('conversationId')?.trim() ||
+      initialParams.get('conversation_id')?.trim() ||
+      ''
+    );
   }
 
-  function getToken() {
-    const fromSidecar = window.sidecar && typeof window.sidecar.token === 'string'
-      ? window.sidecar.token.trim()
-      : '';
-    if (fromSidecar) return fromSidecar;
-    return getUrlParam('token') || '';
-  }
-
-  function buildApiUrl(pathname, params = {}) {
-    const url = new URL(pathname, window.location.origin);
-    const token = getToken();
-    if (token) url.searchParams.set('token', token);
+  function buildRelativePath(pathname, params = {}) {
+    const qs = new URLSearchParams();
     for (const [k, v] of Object.entries(params)) {
       if (v !== undefined && v !== null && String(v).length > 0) {
-        url.searchParams.set(k, String(v));
+        qs.set(k, String(v));
       }
     }
-    return url.toString();
+    const queryStr = qs.toString();
+    return queryStr ? `${pathname}?${queryStr}` : pathname;
   }
 
-  async function sidecarFetch(pathname, params = {}) {
-    const url = buildApiUrl(pathname, params);
-    if (window.sidecar && typeof window.sidecar.fetch === 'function') {
-      return window.sidecar.fetch(url);
+  async function sidecarGetJson(pathname, params = {}) {
+    const relPath = buildRelativePath(pathname, params);
+    const fetcher =
+      window.sidecar && typeof window.sidecar.fetch === 'function'
+        ? window.sidecar.fetch.bind(window.sidecar)
+        : window.fetch.bind(window);
+    const res = await fetcher(relPath, { method: 'GET' });
+    if (!res.ok) {
+      throw new Error(`${pathname} HTTP ${res.status}`);
     }
-    const headers = {};
-    const token = getToken();
-    if (token) headers['X-Sidecar-Token'] = token;
-    return fetch(url, { headers });
+    return res.json();
   }
 
   function detectAndApplyTheme() {
     const root = document.documentElement;
-    if (root.classList.contains('dark') || document.body.classList.contains('dark')) {
+    if (root.classList.contains('dark') || document.body?.classList.contains('dark')) {
       root.setAttribute('data-theme', 'dark');
       return;
     }
-    if (root.classList.contains('light') || document.body.classList.contains('light')) {
+    if (root.classList.contains('light') || document.body?.classList.contains('light')) {
       root.setAttribute('data-theme', 'light');
       return;
     }
-    // Check host-injected --background luminance if present
-    const hostBg = getComputedStyle(root).getPropertyValue('--background').trim();
-    const rgbMatch = hostBg.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
-    if (rgbMatch) {
-      const lum = 0.299 * Number(rgbMatch[1]) + 0.587 * Number(rgbMatch[2]) + 0.114 * Number(rgbMatch[3]);
-      root.setAttribute('data-theme', lum < 128 ? 'dark' : 'light');
-      return;
+    try {
+      const hostBg = getComputedStyle(root).getPropertyValue('--background').trim();
+      const rgbMatch = hostBg.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
+      if (rgbMatch) {
+        const lum =
+          0.299 * Number(rgbMatch[1]) +
+          0.587 * Number(rgbMatch[2]) +
+          0.114 * Number(rgbMatch[3]);
+        root.setAttribute('data-theme', lum < 128 ? 'dark' : 'light');
+        return;
+      }
+    } catch {
+      // ignore
     }
-    const prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+    const prefersDark =
+      window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
     root.setAttribute('data-theme', prefersDark ? 'dark' : 'light');
   }
 
@@ -350,6 +356,22 @@
     }
   }
 
+  function renderEmpty(container, titleText, descText) {
+    container.innerHTML = '';
+    const box = document.createElement('div');
+    box.className = 'empty-state';
+    box.innerHTML = `<div class="empty-symbol">∑</div>`;
+    const h = document.createElement('p');
+    h.className = 'empty-title';
+    h.textContent = titleText;
+    const p = document.createElement('p');
+    p.className = 'empty-desc';
+    p.textContent = descText;
+    box.appendChild(h);
+    box.appendChild(p);
+    container.appendChild(box);
+  }
+
   function render() {
     const content = document.getElementById('content');
     const badgeChat = document.getElementById('badge-chat');
@@ -478,21 +500,6 @@
     }
   }
 
-  function renderEmpty(container, titleText, descText) {
-    const box = document.createElement('div');
-    box.className = 'empty-state';
-    box.innerHTML = `<div class="empty-symbol">∑</div>`;
-    const h = document.createElement('p');
-    h.className = 'empty-title';
-    h.textContent = titleText;
-    const p = document.createElement('p');
-    p.className = 'empty-desc';
-    p.textContent = descText;
-    box.appendChild(h);
-    box.appendChild(p);
-    container.appendChild(box);
-  }
-
   function effectiveConvId() {
     if (state.selectedConvId && state.selectedConvId !== 'auto') {
       return state.selectedConvId;
@@ -500,46 +507,40 @@
     return getHostConversationId() || 'auto';
   }
 
-  async function fetchNow() {
+  async function poll(forceFull = false) {
+    if (state.inFlight && !forceFull) return;
+    state.inFlight = true;
     try {
-      const resp = await sidecarFetch('/api/formulas', { conversationId: effectiveConvId() });
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      state.payload = await resp.json();
-      render();
+      const params = { conversationId: effectiveConvId() };
+      if (!forceFull && state.lastSignature) {
+        params.sinceSig = state.lastSignature;
+      }
+      const data = await sidecarGetJson('/api/formulas', params);
+      setStatus('live', '实时同步');
+      if (!data.unchanged) {
+        state.payload = data;
+        state.lastSignature = data.signature || '';
+        render();
+      }
     } catch (err) {
-      setStatus('offline', '加载失败');
-      console.error('[latex-copy] fetch failed:', err);
+      setStatus('offline', '连接异常');
+      console.error('[latex-copy] poll failed:', err);
+      if (!state.payload) {
+        const content = document.getElementById('content');
+        if (content) {
+          renderEmpty(content, '暂时无法读取对话公式', `错误信息：${err instanceof Error ? err.message : String(err)}（点击右上角 ↻ 重试）`);
+        }
+      }
+    } finally {
+      state.inFlight = false;
+      scheduleNextPoll();
     }
   }
 
-  function connectStream() {
-    if (state.eventSource) {
-      state.eventSource.close();
-      state.eventSource = null;
-    }
-
-    setStatus('connecting', '同步中…');
-    const sseUrl = buildApiUrl('/api/events', { conversationId: effectiveConvId() });
-    const es = new EventSource(sseUrl);
-    state.eventSource = es;
-
-    es.onopen = () => {
-      setStatus('live', '实时同步');
-    };
-
-    es.onmessage = (ev) => {
-      try {
-        state.payload = JSON.parse(ev.data);
-        setStatus('live', '实时同步');
-        render();
-      } catch (err) {
-        console.error('[latex-copy] parse SSE failed:', err);
-      }
-    };
-
-    es.onerror = () => {
-      setStatus('offline', '重连中…');
-    };
+  function scheduleNextPoll() {
+    if (state.pollTimer) clearTimeout(state.pollTimer);
+    if (document.hidden) return;
+    state.pollTimer = setTimeout(() => poll(false), POLL_MS);
   }
 
   function syncControlUI() {
@@ -564,6 +565,28 @@
     if (btnUser) {
       btnUser.classList.toggle('active', state.includeUser);
       btnUser.setAttribute('aria-pressed', String(state.includeUser));
+    }
+  }
+
+  function loadKatexAsync() {
+    if (window.katex) return;
+    try {
+      const css = document.createElement('link');
+      css.rel = 'stylesheet';
+      css.href = 'https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css';
+      css.crossOrigin = 'anonymous';
+      document.head.appendChild(css);
+
+      const script = document.createElement('script');
+      script.src = 'https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js';
+      script.crossOrigin = 'anonymous';
+      script.async = true;
+      script.onload = () => {
+        if (state.payload) render();
+      };
+      document.head.appendChild(script);
+    } catch {
+      // Offline / CSP-restricted environments fall back cleanly to styled source
     }
   }
 
@@ -626,11 +649,13 @@
 
     document.getElementById('conv-select')?.addEventListener('change', (e) => {
       state.selectedConvId = e.target.value || 'auto';
-      connectStream();
+      state.lastSignature = '';
+      poll(true);
     });
 
     document.getElementById('btn-refresh')?.addEventListener('click', () => {
-      fetchNow();
+      state.lastSignature = '';
+      poll(true);
       showToast('已刷新公式列表');
     });
 
@@ -648,7 +673,15 @@
       }
     });
 
-    // React to Antigravity theme switches
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) {
+        poll(false);
+      } else if (state.pollTimer) {
+        clearTimeout(state.pollTimer);
+        state.pollTimer = null;
+      }
+    });
+
     window.addEventListener('themechange', detectAndApplyTheme);
     if (window.matchMedia) {
       window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', detectAndApplyTheme);
@@ -656,35 +689,17 @@
     const observer = new MutationObserver(detectAndApplyTheme);
     observer.observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'data-theme', 'style'] });
 
-    // Watch for host conversationId changes when switching chats in Antigravity
     let lastHostConv = getHostConversationId();
     setInterval(() => {
       const nextHostConv = getHostConversationId();
       if (nextHostConv && nextHostConv !== lastHostConv) {
         lastHostConv = nextHostConv;
         if (state.selectedConvId === 'auto') {
-          connectStream();
+          state.lastSignature = '';
+          poll(true);
         }
       }
     }, 1500);
-  }
-
-  function loadKatexAsync() {
-    if (window.katex) return;
-    const css = document.createElement('link');
-    css.rel = 'stylesheet';
-    css.href = 'https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css';
-    css.crossOrigin = 'anonymous';
-    document.head.appendChild(css);
-
-    const script = document.createElement('script');
-    script.src = 'https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js';
-    script.crossOrigin = 'anonymous';
-    script.async = true;
-    script.onload = () => {
-      if (state.payload) render();
-    };
-    document.head.appendChild(script);
   }
 
   function init() {
@@ -693,8 +708,7 @@
     syncControlUI();
     bindEvents();
     loadKatexAsync();
-    fetchNow();
-    connectStream();
+    poll(true);
     window.__sidecarReady = true;
   }
 

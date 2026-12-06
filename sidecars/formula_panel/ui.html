@@ -4,12 +4,9 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>LaTeX 公式复制</title>
-
-    <link rel="stylesheet" href="/styles.css" />
-
-    <!-- Antigravity sidecar bridge -->
+    <!-- Antigravity sidecar bridge must load first -->
     <script src="/preload.js"></script>
-    <script defer src="/app.js"></script>
+    <link rel="stylesheet" href="/styles.css" />
   </head>
   <body>
     <div class="app-shell">
@@ -99,5 +96,7 @@
 
       <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
     </div>
+
+    <script src="/app.js"></script>
   </body>
 </html>

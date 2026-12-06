@@ -30,7 +30,6 @@ function makeTempBrain() {
   ].join('\n') + '\n';
   fs.writeFileSync(transcriptPath, initialLines, 'utf-8');
 
-  // Add a markdown artifact with a formula
   fs.writeFileSync(
     path.join(root, 'brain', convId, 'notes.md'),
     '# 笔记\n\n正态分布密度函数：$$f(x) = \\frac{1}{\\sqrt{2\\pi}\\sigma} e^{-\\frac{(x-\\mu)^2}{2\\sigma^2}}$$\n',
@@ -40,14 +39,13 @@ function makeTempBrain() {
   return { root, convId, transcriptPath };
 }
 
-test('sidecar server serves UI, enforces token auth, returns formulas & artifacts, and streams SSE updates', async () => {
+test('sidecar server serves UI, returns formulas & artifacts, supports signature short-circuit, and detects appended formulas', async () => {
   const { root, convId, transcriptPath } = makeTempBrain();
   const token = 'test-secret-token';
   const { server, closeAll } = createFormulaSidecarServer({
     appDataDir: root,
     brainDir: path.join(root, 'brain'),
     token,
-    pollIntervalMs: 120,
   });
 
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -68,7 +66,7 @@ test('sidecar server serves UI, enforces token auth, returns formulas & artifact
     assert.ok(html.includes(`/app.js?token=${token}&conversationId=${convId}`));
     assert.ok(html.includes(`/styles.css?token=${token}&conversationId=${convId}`));
 
-    // 3. GET /api/formulas works without custom headers (matches Antigravity sidecar SDK)
+    // 3. GET /api/formulas returns chat + artifact formulas
     const formulasRes = await fetch(`${baseUrl}/api/formulas?conversationId=${convId}`);
     assert.equal(formulasRes.status, 200);
     const data = await formulasRes.json();
@@ -78,40 +76,17 @@ test('sidecar server serves UI, enforces token auth, returns formulas & artifact
     assert.equal(data.artifacts.length, 1);
     assert.equal(data.artifacts[0].filename, 'notes.md');
     assert.equal(data.artifacts[0].formulaCount, 1);
+    assert.ok(data.signature);
 
-    // 4. Unauthorized POST is still rejected with 401
-    const unauthPost = await fetch(`${baseUrl}/api/unknown`, { method: 'POST' });
-    assert.equal(unauthPost.status, 401);
+    // 4. Signature short-circuit returns unchanged: true
+    const unchangedRes = await fetch(
+      `${baseUrl}/api/formulas?conversationId=${convId}&sinceSig=${encodeURIComponent(data.signature)}`,
+    );
+    assert.equal(unchangedRes.status, 200);
+    const unchangedData = await unchangedRes.json();
+    assert.equal(unchangedData.unchanged, true);
 
-    // 5. SSE live update pushes newly appended formulas automatically
-    const abortCtrl = new AbortController();
-    const sseRes = await fetch(`${baseUrl}/api/events?conversationId=${convId}&token=${token}`, {
-      signal: abortCtrl.signal,
-    });
-    assert.equal(sseRes.status, 200);
-    const reader = sseRes.body.getReader();
-    const decoder = new TextDecoder();
-
-    const readNextDataEvent = async () => {
-      let buf = '';
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) throw new Error('SSE closed prematurely');
-        buf += decoder.decode(value, { stream: true });
-        const idx = buf.indexOf('\n\n');
-        if (idx !== -1) {
-          const chunk = buf.slice(0, idx);
-          const dataLine = chunk.split('\n').find((l) => l.startsWith('data: '));
-          if (dataLine) return JSON.parse(dataLine.slice(6));
-          buf = buf.slice(idx + 2);
-        }
-      }
-    };
-
-    const firstEvent = await readNextDataEvent();
-    assert.equal(firstEvent.formulas.length, 1);
-
-    // Append a new assistant reply with another formula
+    // 5. Appending a new assistant reply invalidates signature and returns both formulas
     const extraStep = JSON.stringify({
       step_index: 2,
       source: 'MODEL',
@@ -121,11 +96,18 @@ test('sidecar server serves UI, enforces token auth, returns formulas & artifact
     }) + '\n';
     fs.appendFileSync(transcriptPath, extraStep, 'utf-8');
 
-    const secondEvent = await readNextDataEvent();
-    assert.equal(secondEvent.formulas.length, 2);
-    assert.equal(secondEvent.formulas[1].latex, 'e^{i\\pi} + 1 = 0');
+    const updatedRes = await fetch(
+      `${baseUrl}/api/formulas?conversationId=${convId}&sinceSig=${encodeURIComponent(data.signature)}`,
+    );
+    assert.equal(updatedRes.status, 200);
+    const updatedData = await updatedRes.json();
+    assert.notEqual(updatedData.unchanged, true);
+    assert.equal(updatedData.formulas.length, 2);
+    assert.equal(updatedData.formulas[1].latex, 'e^{i\\pi} + 1 = 0');
 
-    abortCtrl.abort();
+    // 6. Unauthorized POST is rejected with 401
+    const unauthPost = await fetch(`${baseUrl}/api/unknown`, { method: 'POST' });
+    assert.equal(unauthPost.status, 401);
   } finally {
     closeAll();
     await new Promise((resolve) => server.close(resolve));
