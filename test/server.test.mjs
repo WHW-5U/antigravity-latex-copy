@@ -68,14 +68,8 @@ test('sidecar server serves UI, enforces token auth, returns formulas & artifact
     assert.ok(html.includes(`/app.js?token=${token}&conversationId=${convId}`));
     assert.ok(html.includes(`/styles.css?token=${token}&conversationId=${convId}`));
 
-    // 3. Unauthorized API call is rejected with 401
-    const unauthRes = await fetch(`${baseUrl}/api/formulas?conversationId=${convId}`);
-    assert.equal(unauthRes.status, 401);
-
-    // 4. Authorized /api/formulas returns chat + artifact formulas
-    const formulasRes = await fetch(`${baseUrl}/api/formulas?conversationId=${convId}`, {
-      headers: { 'X-Sidecar-Token': token },
-    });
+    // 3. GET /api/formulas works without custom headers (matches Antigravity sidecar SDK)
+    const formulasRes = await fetch(`${baseUrl}/api/formulas?conversationId=${convId}`);
     assert.equal(formulasRes.status, 200);
     const data = await formulasRes.json();
     assert.equal(data.conversationId, convId);
@@ -84,6 +78,10 @@ test('sidecar server serves UI, enforces token auth, returns formulas & artifact
     assert.equal(data.artifacts.length, 1);
     assert.equal(data.artifacts[0].filename, 'notes.md');
     assert.equal(data.artifacts[0].formulaCount, 1);
+
+    // 4. Unauthorized POST is still rejected with 401
+    const unauthPost = await fetch(`${baseUrl}/api/unknown`, { method: 'POST' });
+    assert.equal(unauthPost.status, 401);
 
     // 5. SSE live update pushes newly appended formulas automatically
     const abortCtrl = new AbortController();

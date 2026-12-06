@@ -669,11 +669,31 @@
     }, 1500);
   }
 
+  function loadKatexAsync() {
+    if (window.katex) return;
+    const css = document.createElement('link');
+    css.rel = 'stylesheet';
+    css.href = 'https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css';
+    css.crossOrigin = 'anonymous';
+    document.head.appendChild(css);
+
+    const script = document.createElement('script');
+    script.src = 'https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js';
+    script.crossOrigin = 'anonymous';
+    script.async = true;
+    script.onload = () => {
+      if (state.payload) render();
+    };
+    document.head.appendChild(script);
+  }
+
   function init() {
     loadPrefs();
     detectAndApplyTheme();
     syncControlUI();
     bindEvents();
+    loadKatexAsync();
+    fetchNow();
     connectStream();
     window.__sidecarReady = true;
   }

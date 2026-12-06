@@ -377,8 +377,9 @@ export function createFormulaSidecarServer(options = {}) {
       return;
     }
 
-    // Auth check for data APIs
-    if (!validateToken(req, urlObj)) {
+    // Auth check for mutating APIs (matches Antigravity official sidecar SDK:
+    // GET endpoints & EventSource streams are bound to 127.0.0.1 ephemeral port)
+    if (method !== 'GET' && !validateToken(req, urlObj)) {
       res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify({ error: 'unauthorized' }));
       return;
