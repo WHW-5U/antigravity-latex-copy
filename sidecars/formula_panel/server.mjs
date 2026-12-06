@@ -23,6 +23,9 @@ const DEFAULT_PORT = 8765;
 const HOST = '127.0.0.1';
 const TOKEN_HEADER = 'x-sidecar-token';
 const MAX_CONVERSATIONS = 25;
+const RECENT_CACHE_TTL_MS = 10000;
+
+const recentCache = new Map(); // brainDir -> { at, list }
 
 const RESERVED_IDS = new Set(['.', '..', 'null', 'undefined']);
 
@@ -180,7 +183,12 @@ function readConversationSummary(brainDir, convId) {
   }
 }
 
-export function listRecentConversations(brainDir, limit = MAX_CONVERSATIONS) {
+export function listRecentConversations(brainDir, limit = MAX_CONVERSATIONS, bypassCache = false) {
+  const now = Date.now();
+  const cached = recentCache.get(brainDir);
+  if (!bypassCache && cached && now - cached.at < RECENT_CACHE_TTL_MS) {
+    return cached.list.slice(0, limit);
+  }
   if (!isDir(brainDir)) return [];
   let entries = [];
   try {
@@ -198,6 +206,7 @@ export function listRecentConversations(brainDir, limit = MAX_CONVERSATIONS) {
   }
 
   summaries.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  recentCache.set(brainDir, { at: now, list: summaries });
   return summaries.slice(0, limit);
 }
 
@@ -230,6 +239,19 @@ function computeFastSignature(brainDir, convId) {
 
 export function buildConversationPayload(brainDir, requestedConvId, sinceSig = '') {
   let convId = typeof requestedConvId === 'string' ? requestedConvId.trim() : '';
+
+  // Fast path: when caller already knows convId and passed sinceSig, avoid scanning brain/
+  if (convId && convId !== 'auto' && isSafeId(convId) && sinceSig) {
+    const fastSig = computeFastSignature(brainDir, convId);
+    if (fastSig === sinceSig) {
+      return {
+        conversationId: convId,
+        signature: fastSig,
+        unchanged: true,
+      };
+    }
+  }
+
   const recent = listRecentConversations(brainDir, MAX_CONVERSATIONS);
 
   if (!convId || convId === 'auto' || !isSafeId(convId)) {

@@ -2,7 +2,7 @@
   'use strict';
 
   const STORAGE_KEY = 'ag_latex_copy_prefs_v1';
-  const POLL_MS = 1500;
+  const POLL_MS = 2500;
 
   const rawSearch =
     (typeof window.__ANTIGRAVITY_SIDECAR_SEARCH__ === 'string' &&
@@ -13,6 +13,7 @@
   const state = {
     payload: null,
     lastSignature: '',
+    lastPolledConvId: '',
     activeTab: 'chat', // 'chat' | 'artifacts'
     selectedConvId: 'auto',
     copyFormat: 'raw', // 'raw' | 'auto' | 'inline' | 'block' | 'latex'
@@ -101,31 +102,35 @@
 
   function detectAndApplyTheme() {
     const root = document.documentElement;
+    let nextTheme = '';
     if (root.classList.contains('dark') || document.body?.classList.contains('dark')) {
-      root.setAttribute('data-theme', 'dark');
-      return;
-    }
-    if (root.classList.contains('light') || document.body?.classList.contains('light')) {
-      root.setAttribute('data-theme', 'light');
-      return;
-    }
-    try {
-      const hostBg = getComputedStyle(root).getPropertyValue('--background').trim();
-      const rgbMatch = hostBg.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
-      if (rgbMatch) {
-        const lum =
-          0.299 * Number(rgbMatch[1]) +
-          0.587 * Number(rgbMatch[2]) +
-          0.114 * Number(rgbMatch[3]);
-        root.setAttribute('data-theme', lum < 128 ? 'dark' : 'light');
-        return;
+      nextTheme = 'dark';
+    } else if (root.classList.contains('light') || document.body?.classList.contains('light')) {
+      nextTheme = 'light';
+    } else {
+      try {
+        const hostBg = getComputedStyle(root).getPropertyValue('--background').trim();
+        const rgbMatch = hostBg.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
+        if (rgbMatch) {
+          const lum =
+            0.299 * Number(rgbMatch[1]) +
+            0.587 * Number(rgbMatch[2]) +
+            0.114 * Number(rgbMatch[3]);
+          nextTheme = lum < 128 ? 'dark' : 'light';
+        }
+      } catch {
+        // ignore
       }
-    } catch {
-      // ignore
+      if (!nextTheme) {
+        const prefersDark =
+          window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+        nextTheme = prefersDark ? 'dark' : 'light';
+      }
     }
-    const prefersDark =
-      window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
-    root.setAttribute('data-theme', prefersDark ? 'dark' : 'light');
+    // Only mutate DOM attribute when value actually changes to avoid feedback loops
+    if (root.getAttribute('data-theme') !== nextTheme) {
+      root.setAttribute('data-theme', nextTheme);
+    }
   }
 
   function formatLatexForCopy(formula, formatMode) {
@@ -511,7 +516,12 @@
     if (state.inFlight && !forceFull) return;
     state.inFlight = true;
     try {
-      const params = { conversationId: effectiveConvId() };
+      const convId = effectiveConvId();
+      if (convId !== state.lastPolledConvId) {
+        state.lastPolledConvId = convId;
+        state.lastSignature = '';
+      }
+      const params = { conversationId: convId };
       if (!forceFull && state.lastSignature) {
         params.sinceSig = state.lastSignature;
       }
@@ -682,24 +692,22 @@
       }
     });
 
-    window.addEventListener('themechange', detectAndApplyTheme);
-    if (window.matchMedia) {
-      window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', detectAndApplyTheme);
-    }
-    const observer = new MutationObserver(detectAndApplyTheme);
-    observer.observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'data-theme', 'style'] });
+    let themeRaf = 0;
+    const scheduleThemeSync = () => {
+      if (themeRaf) return;
+      themeRaf = requestAnimationFrame(() => {
+        themeRaf = 0;
+        detectAndApplyTheme();
+      });
+    };
 
-    let lastHostConv = getHostConversationId();
-    setInterval(() => {
-      const nextHostConv = getHostConversationId();
-      if (nextHostConv && nextHostConv !== lastHostConv) {
-        lastHostConv = nextHostConv;
-        if (state.selectedConvId === 'auto') {
-          state.lastSignature = '';
-          poll(true);
-        }
-      }
-    }, 1500);
+    window.addEventListener('themechange', scheduleThemeSync);
+    if (window.matchMedia) {
+      window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', scheduleThemeSync);
+    }
+    // Never observe 'data-theme' itself since detectAndApplyTheme writes 'data-theme'
+    const observer = new MutationObserver(scheduleThemeSync);
+    observer.observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'style'] });
   }
 
   function init() {
