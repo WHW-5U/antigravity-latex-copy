@@ -1,0 +1,13 @@
+{
+  "name": "latex-copy",
+  "displayName": "LaTeX Formula Copy",
+  "version": "1.0.0",
+  "description": "One-click LaTeX formula copy side panel for Antigravity 2.38.0 chat outputs and markdown artifacts. Renders live-synced chat formulas with KaTeX so you can click any formula to copy clean LaTeX without broken mouse-selection formatting.",
+  "logo": "assets/logo.svg",
+  "author": "Trash-Binbin",
+  "suggestedPrompts": [
+    "打开 LaTeX 公式复制面板，方便点按复制当前对话中的公式",
+    "推导一下正态分布的最大似然估计，并在侧边栏打开公式复制面板",
+    "列出当前对话中的所有数学公式并打开一键复制视图"
+  ]
+}

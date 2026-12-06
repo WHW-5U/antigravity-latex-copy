@@ -1,0 +1,115 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>LaTeX 公式复制</title>
+
+    <!-- KaTeX stylesheet (jsDelivr primary, graceful offline fallback) -->
+    <link
+      rel="stylesheet"
+      href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css"
+      crossorigin="anonymous"
+    />
+    <link rel="stylesheet" href="/styles.css" />
+
+    <!-- Antigravity sidecar bridge -->
+    <script src="/preload.js"></script>
+    <script
+      defer
+      src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"
+      crossorigin="anonymous"
+      onerror="window.__katexCdnFailed = true"
+    ></script>
+    <script defer src="/app.js"></script>
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="topbar">
+        <div class="topbar-row">
+          <div class="brand">
+            <span class="brand-icon" aria-hidden="true">Σ</span>
+            <div class="brand-text">
+              <h1 class="brand-title">LaTeX 公式复制</h1>
+              <span id="live-status" class="status-pill status-connecting">
+                <span class="status-dot"></span>
+                <span class="status-label">连接中…</span>
+              </span>
+            </div>
+          </div>
+          <div class="topbar-actions">
+            <button id="btn-copy-all" class="btn btn-primary" type="button" title="复制当前筛选出的全部公式">
+              复制全部
+            </button>
+            <button id="btn-refresh" class="btn btn-icon" type="button" title="手动刷新" aria-label="手动刷新">
+              ↻
+            </button>
+          </div>
+        </div>
+
+        <div class="conv-row">
+          <select id="conv-select" class="conv-select" aria-label="选择对话">
+            <option value="auto">自动跟随当前对话</option>
+          </select>
+        </div>
+
+        <div class="tabs-row" role="tablist" aria-label="公式来源">
+          <button id="tab-chat" class="tab-btn active" role="tab" aria-selected="true" type="button" data-tab="chat">
+            对话输出 <span id="badge-chat" class="badge">0</span>
+          </button>
+          <button id="tab-artifacts" class="tab-btn" role="tab" aria-selected="false" type="button" data-tab="artifacts">
+            Markdown 文档 <span id="badge-artifacts" class="badge">0</span>
+          </button>
+        </div>
+
+        <div class="controls-panel">
+          <div class="format-bar" role="group" aria-label="复制格式">
+            <span class="control-label">格式</span>
+            <div class="segmented" id="format-group">
+              <button type="button" class="seg-btn active" data-format="raw" title="仅复制纯 LaTeX 内容，不带定界符">纯 LaTeX</button>
+              <button type="button" class="seg-btn" data-format="auto" title="行内用 $...$，块级用 $$...$$">自动</button>
+              <button type="button" class="seg-btn" data-format="inline" title="强制包裹为 $...$">$...$</button>
+              <button type="button" class="seg-btn" data-format="block" title="强制包裹为 $$...$$">$$...$$</button>
+              <button type="button" class="seg-btn" data-format="latex" title="使用 \\(...\\) 或 \\[...\\]">\( \)</button>
+            </div>
+          </div>
+
+          <div class="filter-bar">
+            <div class="segmented segmented-sm" id="type-group" role="group" aria-label="公式类型筛选">
+              <button type="button" class="seg-btn active" data-type="all">全部</button>
+              <button type="button" class="seg-btn" data-type="display">块级</button>
+              <button type="button" class="seg-btn" data-type="inline">行内</button>
+            </div>
+
+            <div class="toggle-chips">
+              <button id="toggle-source" type="button" class="chip" aria-pressed="false" title="在公式下方同时显示 LaTeX 源码">源码</button>
+              <button id="toggle-newest" type="button" class="chip active" aria-pressed="true" title="最新回复排在最前面">最新优先</button>
+              <button id="toggle-user" type="button" class="chip" aria-pressed="false" title="同时包含用户提问中的公式">含提问</button>
+            </div>
+          </div>
+
+          <div class="search-bar">
+            <input
+              id="search-input"
+              class="search-input"
+              type="search"
+              placeholder="搜索公式源码或上下文（如 \frac、矩阵、Bayes）…"
+              autocomplete="off"
+              spellcheck="false"
+            />
+          </div>
+        </div>
+      </header>
+
+      <main id="content" class="content" aria-live="polite">
+        <div class="empty-state">
+          <div class="empty-symbol">∫</div>
+          <p class="empty-title">正在加载对话公式…</p>
+          <p class="empty-desc">打开后会自动同步当前对话输出的全部 LaTeX 公式，单击即可复制。</p>
+        </div>
+      </main>
+
+      <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+    </div>
+  </body>
+</html>

@@ -1,0 +1,20 @@
+{
+  "args": [
+    "server.mjs"
+  ],
+  "command": "node",
+  "description": "Real-time LaTeX formula extractor and one-click copier for Antigravity 2.38.0 chat outputs and markdown artifacts",
+  "display_name": "LaTeX 公式复制",
+  "has_web_ui": true,
+  "restart_policy": "always",
+  "ui_config": {
+    "display_name": "LaTeX 公式复制",
+    "views": [
+      {
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
+        "path": "/ui.html",
+        "title": "LaTeX 公式复制"
+      }
+    ]
+  }
+}
